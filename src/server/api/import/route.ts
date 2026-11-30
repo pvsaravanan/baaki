@@ -22,6 +22,13 @@ interface Resolved {
   categoryId: string | null; accountId: string; transferAccountId: string | null; notes: string | null;
 }
 
+type Cat = { id: string; kind: string };
+
+/** Whether a category of this kind can go on this transaction type (as the transaction form allows). */
+function kindFits(kind: string, type: string): boolean {
+  return kind === "both" || (kind === "income") === (type === "income");
+}
+
 /**
  * Dedupe keys for existing rows. Dates are stored from LOCAL calendar
  * components (see fromISODate), so read them back in local time — toISOString()
@@ -45,19 +52,20 @@ export const POST = withUser(async (user, req: NextRequest) => {
 
   // Resolve category + account names to ids.
   const [categories, accounts] = await Promise.all([
-    prisma.category.findMany({ where: { userId: user.id }, select: { id: true, name: true, systemKey: true } }),
+    prisma.category.findMany({ where: { userId: user.id }, select: { id: true, name: true, systemKey: true, kind: true } }),
     prisma.account.findMany({ where: { userId: user.id }, select: { id: true, name: true, isArchived: true } }),
   ]);
-  const catByName = new Map(categories.map((c) => [c.name.toLowerCase(), c.id]));
-  const catBySystemKey = new Map(categories.flatMap((c) => (c.systemKey ? [[c.systemKey, c.id] as const] : [])));
+  const catByName = new Map(categories.map((c) => [c.name.toLowerCase(), c]));
+  const catBySystemKey = new Map(categories.flatMap((c) => (c.systemKey ? [[c.systemKey, c] as const] : [])));
   // Rows never land in an archived account (it no longer counts toward your balance).
   const acctByName = new Map(accounts.filter((a) => !a.isArchived).map((a) => [a.name.toLowerCase(), a.id]));
 
   // SECURITY: only accept a default account the user actually owns. Account
   // names are resolved from this user's own accounts, so those are safe; the
   // client-supplied id is not and must be verified.
-  const ownedAccountIds = new Set(accounts.map((a) => a.id));
-  if (input.defaultAccountId && !ownedAccountIds.has(input.defaultAccountId)) {
+  // Archived accounts don't count: rows never land in one.
+  const activeAccountIds = new Set(accounts.filter((a) => !a.isArchived).map((a) => a.id));
+  if (input.defaultAccountId && !activeAccountIds.has(input.defaultAccountId)) {
     throw new NotFoundError("Account not found");
   }
   const fallbackAccount = input.defaultAccountId ?? accounts.find((a) => !a.isArchived)?.id ?? null;
@@ -65,18 +73,18 @@ export const POST = withUser(async (user, req: NextRequest) => {
   const resolved: Resolved[] = [];
   const unresolvedAccount: InvalidImportRow[] = [];
   for (const row of validation.valid) {
-    const accountId =
-      (row.accountName && acctByName.get(row.accountName.toLowerCase())) || fallbackAccount;
+    // A row that names an account must match one (a typo or an archived
+    // account is flagged, not quietly booked to the default account); only a
+    // row with no account falls back to the default.
+    const accountId = row.accountName
+      ? acctByName.get(row.accountName.toLowerCase()) ?? null
+      : fallbackAccount;
     if (!accountId) {
-      // No account to attach to (unmapped/unmatched account column and no
-      // default account — e.g. a brand-new user with zero accounts). This
-      // used to just `continue`, silently dropping the row from both the
-      // valid and invalid counts with no explanation for the gap.
       unresolvedAccount.push({
         index: row.index,
         raw: input.records[row.index] ?? {},
         errors: row.accountName
-          ? [`No account named "${row.accountName}" — create it first or set a default account`]
+          ? [`No account named "${row.accountName}" — create it first or fix the name in the file`]
           : ["No default account set — add an account or pick one as the import default"],
       });
       continue;
@@ -100,11 +108,14 @@ export const POST = withUser(async (user, req: NextRequest) => {
 
     // Transfers aren't spending or income, so they never carry a category.
     let categoryId: string | null = null;
+    // A category of the wrong kind (an income category on an expense, or the
+    // other way round) is not used; the row stays uncategorized instead.
     if (row.type !== "transfer") {
-      categoryId = row.categoryName ? catByName.get(row.categoryName.toLowerCase()) ?? null : null;
+      const fits = (c: Cat | undefined) => (c && kindFits(c.kind, row.type) ? c.id : null);
+      categoryId = row.categoryName ? fits(catByName.get(row.categoryName.toLowerCase())) : null;
       if (!categoryId) {
         const suggested = suggestCategoryKey(row.description);
-        if (suggested) categoryId = catBySystemKey.get(suggested) ?? null;
+        if (suggested) categoryId = fits(catBySystemKey.get(suggested));
       }
     }
 

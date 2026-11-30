@@ -5,7 +5,7 @@ import { assertAccountsOwned, assertCategoriesOwned } from "@/lib/request/owners
 import { recurringSchema } from "@/lib/request/validation";
 import { loadRecurring } from "@/lib/db/queries";
 import { computeNextOccurrence } from "@/lib/transactions/recurring";
-import { fromISODate } from "@/lib/dates";
+import { addDays, fromISODate, startOfDay } from "@/lib/dates";
 import type { Frequency } from "@/lib/constants";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -34,8 +34,13 @@ export const PATCH = withUser(async (user, req: NextRequest, ctx: Ctx) => {
   // Resuming a paused rule starts from today: occurrences that fell due while
   // it was paused are skipped, not posted all at once.
   const resumed = input.isActive && !existing.isActive;
+  // Never land on (or before) an occurrence that was already posted, or it
+  // would post a second time.
+  const today = startOfDay(new Date());
+  const afterLastPosted = existing.lastPostedDate ? addDays(startOfDay(existing.lastPostedDate), 1) : null;
+  const from = afterLastPosted && afterLastPosted > today ? afterLastPosted : today;
   const next = scheduleChanged || resumed
-    ? computeNextOccurrence(startDate, input.frequency as Frequency, input.interval, new Date())
+    ? computeNextOccurrence(startDate, input.frequency as Frequency, input.interval, from)
     : existing.nextOccurrence;
 
   await prisma.recurringTransaction.update({

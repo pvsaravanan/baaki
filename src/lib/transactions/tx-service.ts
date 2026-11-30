@@ -228,7 +228,13 @@ export async function updateTransaction(userId: string, id: string, input: Trans
     throw new BadRequestError(message, { type: message });
   }
   const settledSum = settled.reduce((sum, s) => sum + s.amount, 0);
-  const splitSum = (input.splits ?? []).reduce((sum, s) => sum + s.amount, 0);
+  // Left out of the request, the open shares are kept (see below), so they
+  // still have to fit in the new amount.
+  const keptOpen =
+    input.splits === undefined && input.type === "expense"
+      ? await prisma.splitShare.findMany({ where: { transactionId: id, settledAt: null }, select: { amount: true } })
+      : [];
+  const splitSum = (input.splits ?? keptOpen).reduce((sum, s) => sum + s.amount, 0);
   if (settledSum + splitSum > input.amount) {
     const message = `The split adds up to more than the amount (${formatINR(settledSum)} is already paid back).`;
     throw new BadRequestError(message, { splits: message });

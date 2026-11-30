@@ -533,3 +533,133 @@ describe("the on-device app", () => {
   });
 
 });
+
+describe("money stays right through edits, imports and exports", () => {
+  const today = () => toISODate(new Date());
+  async function newAccount(name: string, openingBalance = 1_000_000): Promise<AccountDTO> {
+    const { data } = await call<{ accounts: AccountDTO[] }>("POST", "/api/accounts", { name, type: "bank", openingBalance });
+    return data.accounts.find((a) => a.name === name)!;
+  }
+  async function newCategory(name: string, kind: string): Promise<string> {
+    return (await call<{ createdId: string }>("POST", "/api/categories", { name, kind })).data.createdId;
+  }
+  const listed = async (q: string) =>
+    (await call<{ transactions: { description: string; accountId: string; categoryId: string | null }[] }>(
+      "GET", `/api/transactions?q=${encodeURIComponent(q)}`,
+    )).data.transactions;
+
+  it("doesn't post a recurring occurrence again after the rule is paused, resumed or rescheduled", async () => {
+    const account = await newAccount("Rent in");
+    const rule = {
+      name: "Sublet rent", type: "income", amount: 5_000, categoryId: await newCategory("Sublet", "income"),
+      accountId: account.id, frequency: "monthly", interval: 1, startDate: today(), endDate: null, autoPost: true, isActive: true,
+    };
+    await call("POST", "/api/recurring", rule);
+    await call("POST", "/api/recurring/run-due");
+    expect(await listed("Sublet rent")).toHaveLength(1);
+    const id = (await loadPage("recurring", {})).recurring.find((r) => r.name === "Sublet rent")!.id;
+
+    // Pause and resume on the same day.
+    expect((await call("PATCH", `/api/recurring/${id}`, { ...rule, isActive: false })).status).toBe(200);
+    const resumed = await call<{ recurring: RecurringDTO[] }>("PATCH", `/api/recurring/${id}`, rule);
+    expect(resumed.data.recurring.find((r) => r.id === id)!.nextOccurrence > today()).toBe(true);
+    await call("POST", "/api/recurring/run-due");
+    expect(await listed("Sublet rent")).toHaveLength(1);
+
+    // Change how often it repeats, keeping the same start date.
+    expect((await call("PATCH", `/api/recurring/${id}`, { ...rule, interval: 2 })).status).toBe(200);
+    await call("POST", "/api/recurring/run-due");
+    expect(await listed("Sublet rent")).toHaveLength(1);
+  });
+
+  it("won't lower an expense below the shares still to collect when the edit leaves the split out", async () => {
+    const account = await newAccount("Split edit");
+    const base = {
+      type: "expense", amount: 100_000, description: "Team dinner", date: today(),
+      categoryId: await newCategory("Dinners", "expense"), accountId: account.id,
+    };
+    const created = await call<{ transaction: { id: string } }>("POST", "/api/transactions", { ...base, splits: [{ name: "Asha", amount: 80_000 }] });
+    expect(created.status).toBe(201);
+    const url = `/api/transactions/${created.data.transaction.id}`;
+
+    const tooLow = await call<{ fields: Record<string, string> }>("PATCH", url, { ...base, amount: 50_000 });
+    expect(tooLow.status).toBe(400);
+    expect(tooLow.data.fields.splits).toBeTruthy();
+
+    const stillFits = await call<{ transaction: { amount: number; splits: { amount: number }[] } }>("PATCH", url, { ...base, amount: 90_000 });
+    expect(stillFits.status).toBe(200);
+    expect(stillFits.data.transaction).toMatchObject({ amount: 90_000, splits: [{ amount: 80_000 }] });
+  });
+
+  it("flags an imported row whose account doesn't exist instead of booking it to the default account", async () => {
+    const main = await newAccount("Import Main");
+    const spare = await newAccount("Import Spare");
+    const res = await call<{ summary: { imported: number; invalid: number; invalidRows: { errors: string[] }[] } }>("POST", "/api/import", {
+      records: [
+        { Date: "2026-10-01", Description: "Named right", Amount: "-100", Account: "Import Main" },
+        { Date: "2026-10-01", Description: "Named wrong", Amount: "-100", Account: "Import Mian" },
+        { Date: "2026-10-01", Description: "Not named", Amount: "-100", Account: "" },
+      ],
+      mapping: { date: "Date", description: "Description", amount: "Amount", account: "Account" },
+      defaultAccountId: spare.id, dateFormat: "YYYY-MM-DD", commit: true,
+    });
+    expect(res.data.summary).toMatchObject({ imported: 2, invalid: 1 });
+    expect(res.data.summary.invalidRows[0].errors[0]).toMatch(/Import Mian/);
+    expect((await listed("Named right"))[0].accountId).toBe(main.id);
+    expect((await listed("Not named"))[0].accountId).toBe(spare.id);
+    expect(await listed("Named wrong")).toHaveLength(0);
+  });
+
+  it("won't import into an archived default account", async () => {
+    const old = await newAccount("Import Archived");
+    expect((await call("PATCH", `/api/accounts/${old.id}`, { isArchived: true })).status).toBe(200);
+    const res = await call("POST", "/api/import", {
+      records: [{ Date: "2026-10-02", Description: "Into archive", Amount: "-100" }],
+      mapping: { date: "Date", description: "Description", amount: "Amount" },
+      defaultAccountId: old.id, dateFormat: "YYYY-MM-DD", commit: true,
+    });
+    expect(res.status).toBe(404);
+    expect(await listed("Into archive")).toHaveLength(0);
+  });
+
+  it("only gives an imported row a category of the right kind", async () => {
+    const account = await newAccount("Import Kinds");
+    const income = await newCategory("Import Pay", "income");
+    const expense = await newCategory("Import Snacks", "expense");
+    const res = await call<{ summary: { imported: number } }>("POST", "/api/import", {
+      records: [
+        { Date: "2026-10-03", Description: "Kind pay ok", Amount: "500", Type: "income", Category: "Import Pay" },
+        { Date: "2026-10-03", Description: "Kind snack ok", Amount: "-50", Type: "expense", Category: "Import Snacks" },
+        { Date: "2026-10-03", Description: "Kind spend as pay", Amount: "-50", Type: "expense", Category: "Import Pay" },
+        { Date: "2026-10-03", Description: "Kind pay as snack", Amount: "500", Type: "income", Category: "Import Snacks" },
+      ],
+      mapping: { date: "Date", description: "Description", amount: "Amount", type: "Type", category: "Category" },
+      defaultAccountId: account.id, dateFormat: "YYYY-MM-DD", commit: true,
+    });
+    expect(res.data.summary.imported).toBe(4);
+    expect((await listed("Kind pay ok"))[0].categoryId).toBe(income);
+    expect((await listed("Kind snack ok"))[0].categoryId).toBe(expense);
+    expect((await listed("Kind spend as pay"))[0].categoryId).toBeNull();
+    expect((await listed("Kind pay as snack"))[0].categoryId).toBeNull();
+  });
+
+  it("counts split repayments in the exported running balance, as the app does", async () => {
+    const account = await newAccount("Export Split", 100_000);
+    const spent = await call<{ transaction: { splits: { id: string }[] } }>("POST", "/api/transactions", {
+      type: "expense", amount: 50_000, description: "Export trip", date: toISODate(addDays(new Date(), -2)),
+      categoryId: await newCategory("Export Trips", "expense"), accountId: account.id, splits: [{ name: "Ravi", amount: 20_000 }],
+    });
+    expect(spent.status).toBe(201);
+    expect((await call("POST", "/api/splits/settle", { ids: [spent.data.transaction.splits[0].id], accountId: account.id })).status).toBe(200);
+    expect((await call("POST", "/api/transactions", {
+      type: "income", amount: 10_000, description: "Export gift", date: today(),
+      categoryId: await newCategory("Export Gifts", "income"), accountId: account.id,
+    })).status).toBe(201);
+
+    const csv = (await (await handle(`/api/export?format=csv&accountId=${account.id}`)).text()).replace(/^﻿/, "");
+    const balances = csv.trim().split(/\r?\n/).slice(1).map((line) => line.split(",").at(-1));
+    expect(balances).toEqual(["500.00", "800.00"]); // ₹1,000 − ₹500, then + ₹200 paid back + ₹100
+    const { data } = await call<{ accounts: AccountDTO[] }>("GET", "/api/accounts");
+    expect(data.accounts.find((a) => a.id === account.id)!.balance).toBe(80_000);
+  });
+});

@@ -2,7 +2,7 @@ import type { NextRequest } from "@/server/request";
 import { prisma } from "@/lib/db/db";
 import { withUser } from "@/lib/request/api";
 import { buildCSV } from "@/lib/io/csv";
-import { toISODate } from "@/lib/dates";
+import { startOfDay, toISODate } from "@/lib/dates";
 import { buildWhere } from "@/lib/db/query";
 import { buildBackup } from "@/lib/io/backup";
 import { TYPE_LABELS, type TransactionType } from "@/lib/constants";
@@ -21,7 +21,7 @@ export const GET = withUser(async (user, req: NextRequest) => {
     // rows — so walk *every* undeleted transaction in chronological order
     // first, and only afterwards pick out the balance-after for the rows
     // that pass the filter.
-    const [txns, allTxns, categories, accounts] = await Promise.all([
+    const [txns, allTxns, categories, accounts, paidBack] = await Promise.all([
       prisma.transaction.findMany({
         where,
         include: { tags: { include: { tag: true } } },
@@ -29,18 +29,36 @@ export const GET = withUser(async (user, req: NextRequest) => {
       }),
       prisma.transaction.findMany({
         where: { userId: user.id, deletedAt: null },
-        select: { id: true, type: true, amount: true, accountId: true, transferAccountId: true },
+        select: { id: true, type: true, amount: true, date: true, createdAt: true, accountId: true, transferAccountId: true },
         orderBy: [{ date: "asc" }, { createdAt: "asc" }, { id: "asc" }],
       }),
       prisma.category.findMany({ where: { userId: user.id } }),
       prisma.account.findMany({ where: { userId: user.id } }),
+      // Split shares paid back into an account count toward its balance, as
+      // they do in the app (see loadCalcTxns).
+      prisma.splitShare.findMany({
+        where: { settledAt: { not: null }, settledAccountId: { not: null }, transaction: { userId: user.id, deletedAt: null } },
+        select: { amount: true, settledAt: true, settledAccountId: true },
+        orderBy: { settledAt: "asc" },
+      }),
     ]);
     const catName = new Map(categories.map((c) => [c.id, c.name]));
     const acctName = new Map(accounts.map((a) => [a.id, a.name]));
 
     const runningBalance = new Map(accounts.map((a) => [a.id, a.openingBalance]));
     const balanceAfter = new Map<string, number>();
+    // A repayment counts from when it was received: before every row dated
+    // later, and before rows on the same day that were entered after it.
+    const paidBefore = (settledAt: Date, t: { date: Date; createdAt: Date }) => {
+      const day = startOfDay(settledAt).getTime();
+      return day < t.date.getTime() || (day === t.date.getTime() && settledAt <= t.createdAt);
+    };
+    let nextPaid = 0;
     for (const t of allTxns) {
+      while (nextPaid < paidBack.length && paidBefore(paidBack[nextPaid].settledAt!, t)) {
+        const s = paidBack[nextPaid++];
+        runningBalance.set(s.settledAccountId!, (runningBalance.get(s.settledAccountId!) ?? 0) + s.amount);
+      }
       if (t.type === "income") {
         runningBalance.set(t.accountId, (runningBalance.get(t.accountId) ?? 0) + t.amount);
       } else if (t.type === "expense" || t.type === "transfer") {
