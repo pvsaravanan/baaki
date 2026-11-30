@@ -4,7 +4,7 @@ import { join, sep } from "node:path";
 
 vi.mock("@/lib/db/db", async () => (await import("@/test/memory-db")).memoryDb());
 
-import { handle, loadPage, matchRoute } from "./local-server";
+import { handle, loadPage, matchRoute, releaseDatabase } from "./local-server";
 import type { AccountDTO, CategoryDTO, RecurringDTO } from "@/lib/types";
 import { addDays, monthKeyOf, toISODate } from "@/lib/dates";
 
@@ -740,5 +740,25 @@ describe("money stays right through edits, imports and exports", () => {
     expect((await call("POST", "/api/transactions", {
       type: "expense", amount: 100, description: "Race small", date: today(), categoryId: category, accountId: account.id,
     })).status).toBe(201);
+  });
+
+  it("waits for a write under way before closing the database for a reload", async () => {
+    const account = await newAccount("Closing time");
+    const order: string[] = [];
+    const write = handle("/api/import", {
+      method: "POST",
+      body: JSON.stringify({
+        records: Array.from({ length: 200 }, (_, n) => ({ Date: "2026-10-06", Description: `Closing ${n}`, Amount: "-1" })),
+        mapping: { date: "Date", description: "Description", amount: "Amount" },
+        defaultAccountId: account.id, dateFormat: "YYYY-MM-DD", commit: true, skipDuplicates: false,
+      }),
+    }).then((res) => {
+      order.push("write");
+      return res.json();
+    });
+    const closed = releaseDatabase().then(() => order.push("closed"));
+    await Promise.all([write, closed]);
+    expect(order).toEqual(["write", "closed"]);
+    expect((await write).summary.imported).toBe(200);
   });
 });

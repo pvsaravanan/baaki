@@ -26,8 +26,10 @@ export const pglite = new PGliteWorker(dbWorker);
  * restarts, which left the next page unable to open the database. The app's
  * own reloads go through reloadApp (src/lib/request/local-api.ts), which calls this.
  * (Doing it on pagehide doesn't work: by then WebKit has stopped the worker.)
+ * `waitMs` leaves room for the worker to wait out a start-up under way
+ * (OPENING_WAIT_MS in ./db-worker.ts); it normally answers at once.
  */
-export function releaseDb(waitMs = 1000): Promise<void> {
+export function releaseDb(waitMs = 4000): Promise<void> {
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);

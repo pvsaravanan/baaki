@@ -54,7 +54,6 @@ export function matchRoute(pathname: string): { module: RouteModule; params: Rec
 
 /** Answer one `/api/...` request, the way the server used to. */
 export async function handle(url: string, init: RequestInit = {}): Promise<Response> {
-  await ensureDb();
   const target = new URL(url, "http://baaki.local");
   const route = matchRoute(target.pathname);
   if (!route) return Response.json({ error: "Not found" }, { status: 404 });
@@ -62,8 +61,14 @@ export async function handle(url: string, init: RequestInit = {}): Promise<Respo
   const handler = route.module[method];
   if (!handler) return Response.json({ error: "Method not allowed" }, { status: 405 });
   const run = () => handler(localRequest(target, { ...init, method }), { params: Promise.resolve(route.params) });
-  if (method === "GET") return run();
+  if (method === "GET") {
+    await ensureDb();
+    return run();
+  }
+  // A write joins the queue as soon as it's asked for, before the database
+  // has even opened, so it finishes before a reload that came after it.
   return oneWriteAtATime(async () => {
+    await ensureDb();
     // Reads share one short-lived copy of the tables (see queries.ts); anything
     // that writes empties it before and after, so no screen reads stale data.
     clearQueryCache();
@@ -100,17 +105,37 @@ export async function loadPage<K extends PageName>(name: K, params: Record<strin
 
 /** Close the database's files before the app reloads (see releaseDb). */
 export async function releaseDatabase(): Promise<void> {
-  await releaseDb();
+  await afterWrites(() => releaseDb());
+}
+
+/**
+ * Run `close` once the writes already under way have finished, so closing the
+ * files can't cut a transaction off between two of its statements (it would
+ * be rolled back, and an auto-post or an import silently lost). Holding the
+ * write queue also keeps new writes from starting until it's done. A write
+ * that never finishes (a stuck database, when erasing) mustn't keep the app
+ * from closing: past `waitMs`, close anyway.
+ */
+async function afterWrites(close: () => Promise<void>, waitMs = 5_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const queued = oneWriteAtATime(close);
+  const waited = await Promise.race([
+    queued.then(() => true),
+    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), waitMs))),
+  ]);
+  clearTimeout(timer);
+  if (!waited) await close();
 }
 
 /**
  * Last resort when the database can't be opened: close it and delete its
  * files, so the app starts over with a fresh one (a backup file can then be
- * restored from Settings). The caller reloads the app afterwards.
+ * restored from Settings). The caller reloads the app afterwards. Throws if
+ * the files couldn't be deleted.
  */
 export async function eraseEverything(): Promise<void> {
   clearQueryCache();
-  await releaseDb();
+  await afterWrites(() => releaseDb());
   await pglite.close().catch(() => undefined);
   await removeStoredData();
 }

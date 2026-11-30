@@ -56,6 +56,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 function RecoveryScreen({ error, onRetry }: { error: Error; onRetry: () => void }) {
   const confirm = useConfirm();
   const [erasing, setErasing] = useState(false);
+  const [eraseFailed, setEraseFailed] = useState(false);
   // baaki's database needs the WebView's private file system (OPFS). A WebView
   // that's too old lacks it, and erasing data can't fix that: updating can.
   const unsupported = typeof navigator === "undefined" || typeof navigator.storage?.getDirectory !== "function";
@@ -72,11 +73,17 @@ function RecoveryScreen({ error, onRetry }: { error: Error; onRetry: () => void 
     });
     if (!ok) return;
     setErasing(true);
+    setEraseFailed(false);
     try {
       await eraseLocalData();
-    } finally {
-      window.location.replace("/");
+    } catch {
+      // The files are still there (held open): reloading would only land back
+      // here, so say what to do instead.
+      setErasing(false);
+      setEraseFailed(true);
+      return;
     }
+    window.location.replace("/");
   }
 
   return (
@@ -121,6 +128,12 @@ function RecoveryScreen({ error, onRetry }: { error: Error; onRetry: () => void 
           </Button>
         )}
       </div>
+      {eraseFailed && (
+        <p role="alert" className="max-w-sm text-sm text-fg">
+          baaki couldn&apos;t erase its data: it&apos;s still in use. Close baaki in the app switcher, open it again
+          and erase from here.
+        </p>
+      )}
       <p className="max-w-sm break-words text-2xs text-faint">Details: {error.message}</p>
     </div>
   );

@@ -42,6 +42,12 @@ function patchAccessHandle() {
 patchAccessHandle();
 
 let fs: OpfsAhpFS | undefined;
+/** The database starting up (its files are opened along the way). */
+let opening: Promise<unknown> | undefined;
+/** Set once the page asked for the files to be closed: nothing opens them again. */
+let released = false;
+/** How long a release waits for a start-up under way, before closing anyway. */
+const OPENING_WAIT_MS = 2_000;
 
 /**
  * Close the database's files now, before the app reloads its page or erases
@@ -51,21 +57,40 @@ let fs: OpfsAhpFS | undefined;
  * open timed out. Closing them is all that's needed: Postgres isn't shut down
  * first, and on the next open it recovers from its write-ahead log, as it
  * does when the app is killed. Messages are handled between tasks, so no
- * query is cut off mid-write.
+ * query is cut off mid-write (the page waits for its transactions to finish
+ * first: see afterWrites in src/server/local-server.ts).
+ *
+ * A release can arrive while the database is still starting (a reload from
+ * the loading screen): its files open partway through start-up, so closing
+ * straight away could miss them and leave them open behind the reply. Wait
+ * for start-up to finish (or give up on it), then close.
  */
 addEventListener("message", (event: MessageEvent) => {
   if (event.data?.type !== RELEASE_DB) return;
-  const open = fs;
-  fs = undefined;
-  void Promise.resolve(open?.closeFs())
+  released = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const started = Promise.race([
+    Promise.resolve(opening).catch(() => undefined),
+    new Promise((resolve) => (timer = setTimeout(resolve, OPENING_WAIT_MS))),
+  ]);
+  void started
+    .then(() => {
+      clearTimeout(timer);
+      const open = fs;
+      fs = undefined;
+      return open?.closeFs();
+    })
     .catch(() => undefined)
     .finally(() => postMessage({ type: DB_RELEASED }));
 });
 
 worker({
   async init() {
+    // Released before start-up began: the page is going away, don't open the files.
+    if (released) throw new Error("The database was closed.");
     fs = new OpfsAhpFS(DATA_DIR);
     const pg = new PGlite({ fs });
+    opening = pg.waitReady;
     await pg.waitReady;
     return pg;
   },
