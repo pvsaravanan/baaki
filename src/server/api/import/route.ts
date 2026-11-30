@@ -190,11 +190,11 @@ export const POST = withUser(async (user, req: NextRequest) => {
     });
   }
 
-  // Commit: re-check duplicates and insert inside a single transaction so a
-  // second concurrent commit of the same file (double-click, client retry)
-  // can't both read the same "not yet imported" snapshot and both insert —
-  // the second commit's re-read inside its own transaction will see the
-  // first commit's rows once it has committed.
+  // Commit: re-check duplicates and insert in one transaction, so the rows
+  // checked are the rows written. Two commits of the same file (a double tap,
+  // a retry) can't both insert: write requests run one at a time (see
+  // oneWriteAtATime in src/server/local-server.ts), and the database runs each
+  // transaction on its own, so the second sees the first one's rows.
   const imported = await prisma.$transaction(async (db) => {
     const existing = await db.transaction.findMany({
       where: dedupeWhere,

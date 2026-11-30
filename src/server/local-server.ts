@@ -61,15 +61,33 @@ export async function handle(url: string, init: RequestInit = {}): Promise<Respo
   const method = (init.method ?? "GET").toUpperCase() as Method;
   const handler = route.module[method];
   if (!handler) return Response.json({ error: "Method not allowed" }, { status: 405 });
-  // Reads share one short-lived copy of the tables (see queries.ts); anything
-  // that writes empties it before and after, so no screen reads stale data.
-  const writes = method !== "GET";
-  if (writes) clearQueryCache();
-  try {
-    return await handler(localRequest(target, { ...init, method }), { params: Promise.resolve(route.params) });
-  } finally {
-    if (writes) clearQueryCache();
-  }
+  const run = () => handler(localRequest(target, { ...init, method }), { params: Promise.resolve(route.params) });
+  if (method === "GET") return run();
+  return oneWriteAtATime(async () => {
+    // Reads share one short-lived copy of the tables (see queries.ts); anything
+    // that writes empties it before and after, so no screen reads stale data.
+    clearQueryCache();
+    try {
+      return await run();
+    } finally {
+      clearQueryCache();
+    }
+  });
+}
+
+/**
+ * Requests that write run one after another. A write checks before it writes
+ * (is there enough balance, is the name free, was this already imported), and
+ * those checks read outside the write's own transaction: two at once, say the
+ * auto-post on app open and a tap on "Post now", could both pass the check and
+ * both write. One phone, one person: queueing them costs nothing noticeable.
+ * (Route handlers never call back into `handle`, so this can't wait on itself.)
+ */
+let writeQueue: Promise<unknown> = Promise.resolve();
+function oneWriteAtATime<T>(write: () => Promise<T>): Promise<T> {
+  const result = writeQueue.then(write, write);
+  writeQueue = result.catch(() => undefined);
+  return result;
 }
 
 /** Load one screen's data (see ./pages). */

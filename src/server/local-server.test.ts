@@ -717,4 +717,28 @@ describe("money stays right through edits, imports and exports", () => {
     expect((await call<{ posted: number }>("POST", "/api/recurring/run-due")).data.posted).toBeGreaterThanOrEqual(1);
     expect(await listed("Flat rent")).toHaveLength(1);
   });
+
+  it("runs overlapping writes one at a time, so two spends can't both pass the balance check", async () => {
+    const account = await newAccount("Race wallet", 50_000);
+    const category = await newCategory("Race snacks", "expense");
+    const spend = (description: string) =>
+      call("POST", "/api/transactions", { type: "expense", amount: 30_000, description, date: today(), categoryId: category, accountId: account.id });
+    const statuses = (await Promise.all([spend("Race one"), spend("Race two")])).map((r) => r.status).sort();
+    expect(statuses).toEqual([201, 400]);
+
+    // The same for an import sent twice at once: it goes in once.
+    const file = {
+      records: [{ Date: "2026-10-05", Description: "Race import", Amount: "-50" }],
+      mapping: { date: "Date", description: "Description", amount: "Amount" },
+      defaultAccountId: account.id, dateFormat: "YYYY-MM-DD", commit: true,
+    };
+    await Promise.all([call("POST", "/api/import", file), call("POST", "/api/import", file)]);
+    expect(await listed("Race import")).toHaveLength(1);
+
+    // A failed write doesn't hold up the next one.
+    expect((await spend("Race three")).status).toBe(400);
+    expect((await call("POST", "/api/transactions", {
+      type: "expense", amount: 100, description: "Race small", date: today(), categoryId: category, accountId: account.id,
+    })).status).toBe(201);
+  });
 });
