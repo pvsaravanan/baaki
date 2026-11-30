@@ -18,7 +18,10 @@ export async function assertSufficientBalance(
   userId: string,
   before: Movement[],
   after: Movement[],
-  /** `removing`: the change takes money away; `action` names it in the message ("delete this"). */
+  /**
+   * `removing`: the change takes money away. `action` names the change in the
+   * message ("delete this", "import this file").
+   */
   opts: { removing?: boolean; action?: string } = {},
 ): Promise<void> {
   const ids = accountsLowered(before, after);
@@ -48,7 +51,9 @@ export async function assertSufficientBalance(
     const { name, available } = shortfalls[0];
     const message = opts.removing
       ? `Can't ${opts.action ?? "delete this"}: ${name} would go below ₹0 (it holds ${formatINR(available)} without it).`
-      : `Not enough balance in ${name}: only ${formatINR(available)} available.`;
+      : opts.action
+        ? `Can't ${opts.action}: not enough balance in ${name} (only ${formatINR(available)} available).`
+        : `Not enough balance in ${name}: only ${formatINR(available)} available.`;
     throw new BadRequestError(message, { amount: message });
   }
 }

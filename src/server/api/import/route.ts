@@ -5,6 +5,7 @@ import { json, NotFoundError, withUser } from "@/lib/request/api";
 import { dedupeKey, planImport, validateImportRows, type ColumnMapping, type InvalidImportRow } from "@/lib/io/csv";
 import { endOfDayExclusive, fromISODate, startOfDay, toISODate } from "@/lib/dates";
 import { suggestCategoryKey } from "@/lib/transactions/categorize";
+import { assertSufficientBalance } from "@/lib/transactions/tx-service";
 
 const importSchema = z.object({
   records: z.array(z.record(z.string(), z.string())).max(5000),
@@ -151,14 +152,25 @@ export const POST = withUser(async (user, req: NextRequest) => {
     dedupeWhere = { ...dedupeWhere, date: { gte: startOfDay(new Date(min)), lt: endOfDayExclusive(new Date(max)) } };
   }
 
+  // Dedupe against a snapshot read: enough for the preview, which writes
+  // nothing — the authoritative check happens inside the transaction below.
+  const existing = await prisma.transaction.findMany({
+    where: dedupeWhere,
+    select: { date: true, amount: true, description: true, type: true, accountId: true },
+  });
+  const { toCreate: planned, duplicates } = planImport(resolved, keysFrom(existing), input.skipDuplicates);
+
+  // Like an entry made by hand, an import can't take an account below ₹0
+  // (credit cards excepted). Checked in the preview too, so the user hears
+  // about it before importing; nothing is imported if it fails.
+  await assertSufficientBalance(
+    user.id,
+    [],
+    planned.map((t) => ({ type: t.type, amount: t.amount, accountId: t.accountId, transferAccountId: t.transferAccountId })),
+    { action: "import this file" },
+  );
+
   if (!input.commit) {
-    // Preview only: dedupe against a snapshot read is fine here since nothing
-    // is written — the authoritative check happens inside the transaction below.
-    const existing = await prisma.transaction.findMany({
-      where: dedupeWhere,
-      select: { date: true, amount: true, description: true, type: true, accountId: true },
-    });
-    const { toCreate: planned, duplicates } = planImport(resolved, keysFrom(existing), input.skipDuplicates);
     const willImport = planned.length;
     return json({
       preview: true,

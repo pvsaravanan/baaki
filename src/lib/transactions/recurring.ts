@@ -2,6 +2,8 @@ import type { RecurringTransaction } from "@/generated/prisma/client";
 import { prisma } from "../db/db";
 import { findOccurrenceIndex, occurrenceAt, startOfDay } from "../dates";
 import type { Frequency } from "../constants";
+import { BadRequestError } from "../request/api";
+import { assertSufficientBalance } from "./tx-service";
 
 /**
  * First occurrence on or after `from`, anchored to `startDate` (see
@@ -59,11 +61,14 @@ export function upcomingOccurrences(
  * same transaction and duplicate real money.
  *
  * Returns the new transaction id, or null when another request won the race.
+ * Throws a BadRequestError, posting nothing, when an account it uses has been
+ * archived or the post would take one below ₹0 (as an entry made by hand would).
  */
 export async function postOccurrence(
   rule: RecurringTransaction,
   date: Date,
 ): Promise<string | null> {
+  await assertCanPost(rule);
   const expected = rule.nextOccurrence;
   // Anchor to the rule's original startDate rather than chaining forward
   // from `date` — see `occurrenceAt` for why chaining causes permanent
@@ -110,6 +115,24 @@ export async function postOccurrence(
   }
 }
 
+/** The checks every other way of recording money goes through. */
+async function assertCanPost(rule: RecurringTransaction): Promise<void> {
+  const ids = [rule.accountId, rule.transferAccountId].filter((id): id is string => !!id);
+  const archived = await prisma.account.findFirst({
+    where: { userId: rule.userId, id: { in: ids }, isArchived: true },
+    select: { name: true },
+  });
+  if (archived) {
+    throw new BadRequestError(`${archived.name} is archived. Restore it, or change the account this repeats in.`);
+  }
+  await assertSufficientBalance(
+    rule.userId,
+    [],
+    [{ type: rule.type, amount: rule.amount, accountId: rule.accountId, transferAccountId: rule.transferAccountId }],
+    { action: `post ${rule.name}` },
+  );
+}
+
 /** Internal signal used to roll back a lost race. */
 class OccurrenceAlreadyPosted extends Error {}
 
@@ -133,7 +156,15 @@ export async function postDueRecurring(userId: string, now: Date): Promise<numbe
         await prisma.recurringTransaction.update({ where: { id: current.id }, data: { isActive: false } });
         break;
       }
-      const id = await postOccurrence(current, current.nextOccurrence);
+      let id: string | null;
+      try {
+        id = await postOccurrence(current, current.nextOccurrence);
+      } catch (err) {
+        // Not enough money, or its account was archived: leave it due (it posts
+        // once that's sorted) and carry on with the other rules.
+        if (err instanceof BadRequestError) break;
+        throw err;
+      }
       // Another request claimed this occurrence — stop; it owns the catch-up.
       if (id === null) break;
       posted += 1;

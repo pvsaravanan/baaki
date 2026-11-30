@@ -662,4 +662,59 @@ describe("money stays right through edits, imports and exports", () => {
     const { data } = await call<{ accounts: AccountDTO[] }>("GET", "/api/accounts");
     expect(data.accounts.find((a) => a.id === account.id)!.balance).toBe(80_000);
   });
+
+  it("won't import a file that takes an account below ₹0, and says so in the preview", async () => {
+    const cash = await newAccount("Import Wallet", 50_000);
+    const file = (commit: boolean) => ({
+      records: [
+        { Date: "2026-10-04", Description: "Overdraw a", Amount: "-300" },
+        { Date: "2026-10-04", Description: "Overdraw b", Amount: "-300" },
+      ],
+      mapping: { date: "Date", description: "Description", amount: "Amount" },
+      defaultAccountId: cash.id, dateFormat: "YYYY-MM-DD", commit,
+    });
+    for (const commit of [false, true]) {
+      const res = await call<{ error: string }>("POST", "/api/import", file(commit));
+      expect(res.status).toBe(400);
+      expect(res.data.error).toMatch(/import this file.*Import Wallet.*₹500/);
+    }
+    expect(await listed("Overdraw")).toHaveLength(0);
+
+    // Income in the same file pays for it.
+    const paid = file(true);
+    paid.records.push({ Date: "2026-10-04", Description: "Overdraw refund", Amount: "200" });
+    expect((await call<{ summary: { imported: number } }>("POST", "/api/import", paid)).data.summary.imported).toBe(3);
+  });
+
+  it("holds a recurring post that would overdraw or use an archived account, leaving it due", async () => {
+    const account = await newAccount("Rent out", 10_000);
+    const rule = {
+      name: "Flat rent", type: "expense", amount: 15_000, categoryId: await newCategory("Flat", "expense"),
+      accountId: account.id, frequency: "monthly", interval: 1, startDate: today(), endDate: null, autoPost: true, isActive: true,
+    };
+    await call("POST", "/api/recurring", rule);
+    const due = async () => (await loadPage("recurring", {})).recurring.find((r) => r.name === "Flat rent")!;
+
+    // Auto-post skips it, and the other rules still run.
+    expect((await call("POST", "/api/recurring/run-due")).status).toBe(200);
+    expect(await listed("Flat rent")).toHaveLength(0);
+    expect((await due()).nextOccurrence).toBe(today());
+    const now = await call<{ error: string }>("POST", `/api/recurring/${(await due()).id}/post`);
+    expect(now.status).toBe(400);
+    expect(now.data.error).toMatch(/post Flat rent.*Rent out/);
+
+    // An archived account holds it too, even with the money there.
+    await call("PATCH", `/api/accounts/${account.id}`, { openingBalance: 100_000 });
+    await call("PATCH", `/api/accounts/${account.id}`, { isArchived: true });
+    const archived = await call<{ error: string }>("POST", `/api/recurring/${(await due()).id}/post`);
+    expect(archived.status).toBe(400);
+    expect(archived.data.error).toMatch(/archived/);
+    await call("POST", "/api/recurring/run-due");
+    expect(await listed("Flat rent")).toHaveLength(0);
+
+    // Sorted out, it posts.
+    await call("PATCH", `/api/accounts/${account.id}`, { isArchived: false });
+    expect((await call<{ posted: number }>("POST", "/api/recurring/run-due")).data.posted).toBeGreaterThanOrEqual(1);
+    expect(await listed("Flat rent")).toHaveLength(1);
+  });
 });

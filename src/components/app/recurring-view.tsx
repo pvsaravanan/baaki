@@ -26,7 +26,7 @@ import { CategoryIcon } from "@/components/app/category-icon";
 import { SectionIcon } from "@/components/app/section-icon";
 import { RecurringForm } from "./recurring-form/recurring-form";
 import { useAppData, useLookups } from "./app-data";
-import { apiDelete, apiPatch, apiPost } from "@/lib/request/http";
+import { apiDelete, apiPatch, apiPost, ApiError } from "@/lib/request/http";
 import { fromISODate, formatDate, toISODate } from "@/lib/dates";
 import { FREQUENCY_LABELS, type Frequency } from "@/lib/constants";
 import { formatINR } from "@/lib/money/money";
@@ -244,8 +244,9 @@ function RecurringRow({
       onChange(res.recurring);
       refresh();
       toast.success(success);
-    } catch {
-      toast.error(failure);
+    } catch (err) {
+      // The app's own reason (not enough balance, account archived…) says what to do.
+      toast.error(err instanceof ApiError ? err.message : failure);
     } finally {
       setBusy(false);
     }

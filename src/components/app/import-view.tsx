@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useToast } from "@/components/ui/toast";
 import { useAppData } from "./app-data";
 import { apiPost, ApiError } from "@/lib/request/http";
+import { saveFile } from "@/lib/io/save-file";
 import { findHeaderRow, hasAmountMapping, recordsFromRows, type ColumnMapping, type ImportField } from "@/lib/io/csv";
 import { pickSheet, sheetToRows } from "@/lib/io/spreadsheet";
 import { isBackupFileName, useBackupRestore } from "./settings/use-backup-restore";
@@ -160,13 +161,11 @@ export function ImportView() {
       "2026-08-03,Coffee with team,-320,expense,Food,Cash",
       "05/08/2026,Electricity bill,-1899,expense,Bills & Utilities,HDFC Bank",
     ].join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "baaki-sample.csv";
-    a.click();
-    URL.revokeObjectURL(url);
+    // Through saveFile: a phone's WebView can't download a blob, so there it
+    // opens the share sheet instead.
+    saveFile("baaki-sample.csv", new Blob([csv], { type: "text/csv;charset=utf-8;" })).catch(() =>
+      toast.error("Could not save the sample file."),
+    );
   }
 
   function reset() {
